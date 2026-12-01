@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, SafeAreaView, StatusBar, FlatList, Modal, ScrollView, Platform, Alert } from 'react-native';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { StyleSheet, Text, View, TextInput, TouchableOpacity, SafeAreaView, StatusBar, FlatList, Modal, ScrollView, Platform, Alert, ActivityIndicator, RefreshControl } from 'react-native';
+import { listarUsuarios, criarUsuario, atualizarUsuario, inativarUsuario } from '../services/api';
 
 const COLORS = {
   greenIF: '#2F9E41',
@@ -12,16 +13,35 @@ const COLORS = {
   neutralTexto: '#757575',
 };
 
-const mockUsuarios = [
-  { id_usuario: '1', nome_completo: 'Carlos Bento', email: 'carlos.bento@ifam.edu.br', perfil: 'Solicitante', identificacao_institucional: '123456', status_conta: 'Ativo' },
-  { id_usuario: '2', nome_completo: 'Ana Silva', email: 'ana.silva@ifam.edu.br', perfil: 'Administrador', identificacao_institucional: '987654', status_conta: 'Ativo' },
-  { id_usuario: '3', nome_completo: 'Marcos Souza', email: 'marcos.souza@ifam.edu.br', perfil: 'Solicitante', identificacao_institucional: '112233', status_conta: 'Bloqueado_por_Atraso' },
-];
+// --- Mensagens compatíveis com Web (window.alert/confirm) e Mobile (Alert.alert) ---
+const mostrarMensagem = (titulo, mensagem) => {
+  if (Platform.OS === 'web') {
+    window.alert(`${titulo}\n\n${mensagem}`);
+  } else {
+    Alert.alert(titulo, mensagem);
+  }
+};
+
+const confirmarAcao = (titulo, mensagem, textoConfirmar, onConfirmar) => {
+  if (Platform.OS === 'web') {
+    if (window.confirm(`${titulo}\n\n${mensagem}`)) onConfirmar();
+  } else {
+    Alert.alert(titulo, mensagem, [
+      { text: 'Cancelar', style: 'cancel' },
+      { text: textoConfirmar, onPress: onConfirmar, style: 'destructive' },
+    ]);
+  }
+};
 
 export default function CrudUsuariosScreen({ onBackToMenu }) {
-  
-  const [usuarios, setUsuarios] = useState(mockUsuarios);
-  
+
+  // Dados vindos da API (GET /usuarios)
+  const [usuarios, setUsuarios] = useState([]);
+  const [carregando, setCarregando] = useState(true);   // carregamento inicial
+  const [atualizando, setAtualizando] = useState(false); // "puxar para atualizar"
+  const [salvando, setSalvando] = useState(false);       // POST/PUT em andamento
+  const [erroCarregamento, setErroCarregamento] = useState(null);
+
   // --- ESTADOS DE PESQUISA E FILTRO ---
   const [busca, setBusca] = useState('');
   const [filtroPerfil, setFiltroPerfil] = useState('Todos'); // 'Todos', 'Administrador' ou 'Solicitante'
@@ -41,17 +61,33 @@ export default function CrudUsuariosScreen({ onBackToMenu }) {
   const opcoesPerfil = ['Solicitante', 'Administrador'];
   const opcoesStatus = ['Ativo', 'Bloqueado_por_Atraso', 'Inativo'];
 
-  // --- LÓGICA DE FILTRAGEM ---
-  const usuariosFiltrados = usuarios.filter((u) => {
-    const textoBusca = busca.toLowerCase();
-    const bateNome = u.nome_completo.toLowerCase().includes(textoBusca);
-    const bateSiape = u.identificacao_institucional.includes(textoBusca);
-    const bateBusca = bateNome || bateSiape;
-    
-    const batePerfil = filtroPerfil === 'Todos' || u.perfil === filtroPerfil;
-    
-    return bateBusca && batePerfil;
-  });
+  // --- CARREGAMENTO DA API (filtros aplicados no back-end) ---
+  const filtrosRef = useRef({ busca, filtroPerfil });
+  filtrosRef.current = { busca, filtroPerfil };
+
+  const carregarUsuarios = useCallback(async ({ puxou = false } = {}) => {
+    if (puxou) setAtualizando(true);
+    try {
+      const { busca: b, filtroPerfil: p } = filtrosRef.current;
+      const dados = await listarUsuarios({ busca: b, perfil: p });
+      setUsuarios(dados);
+      setErroCarregamento(null);
+    } catch (erro) {
+      setErroCarregamento(erro.message);
+      if (puxou) mostrarMensagem('Erro ao carregar', erro.message);
+    } finally {
+      setCarregando(false);
+      setAtualizando(false);
+    }
+  }, []);
+
+  // Recarrega ao abrir a tela e sempre que a busca/filtro mudar (com pequeno atraso ao digitar)
+  useEffect(() => {
+    const timer = setTimeout(() => carregarUsuarios(), busca ? 350 : 0);
+    return () => clearTimeout(timer);
+  }, [busca, filtroPerfil, carregarUsuarios]);
+
+  const usuariosFiltrados = usuarios;
 
   const handleOpenCreate = () => {
     setIsEditing(false);
@@ -75,40 +111,57 @@ export default function CrudUsuariosScreen({ onBackToMenu }) {
     setModalVisible(true);
   };
 
-  const handleSave = () => {
-    if (!nomeCompleto || !email || !identificacao) {
-      alert('Por favor, preencha todos os campos obrigatórios.');
+  // POST /usuarios (novo) ou PUT /usuarios/{id} (edição)
+  const handleSave = async () => {
+    if (!nomeCompleto.trim() || !email.trim() || !identificacao.trim()) {
+      mostrarMensagem('Campos obrigatórios', 'Por favor, preencha nome, e-mail e SIAPE/Matrícula.');
       return;
     }
 
     const payload = {
-      id_usuario: isEditing ? idAtual : Date.now().toString(),
-      nome_completo: nomeCompleto,
-      email: email,
+      nome_completo: nomeCompleto.trim(),
+      email: email.trim(),
       perfil: perfil,
-      identificacao_institucional: identificacao,
+      identificacao_institucional: identificacao.trim(),
       status_conta: statusConta,
     };
 
-    if (isEditing) {
-      setUsuarios(usuarios.map(u => (u.id_usuario === idAtual ? payload : u)));
-    } else {
-      setUsuarios([...usuarios, payload]);
+    setSalvando(true);
+    try {
+      if (isEditing) {
+        await atualizarUsuario(idAtual, payload);
+      } else {
+        await criarUsuario(payload);
+      }
+      setModalVisible(false);
+      await carregarUsuarios();
+      mostrarMensagem('Sucesso', isEditing ? 'Usuário atualizado com sucesso!' : 'Novo usuário cadastrado com sucesso!');
+    } catch (erro) {
+      mostrarMensagem('Não foi possível salvar', erro.message);
+    } finally {
+      setSalvando(false);
     }
-    setModalVisible(false);
   };
 
-  const handleDelete = (id) => {
-    if (Platform.OS === 'web') {
-      if (confirm('Tem certeza que deseja inativar/excluir este usuário?')) {
-        setUsuarios(usuarios.filter(u => u.id_usuario !== id));
-      }
-    } else {
-      Alert.alert('Excluir Usuário', 'Tem certeza que deseja inativar/excluir este usuário?', [
-        { text: 'Cancelar', style: 'cancel' },
-        { text: 'Excluir', onPress: () => setUsuarios(usuarios.filter(u => u.id_usuario !== id)), style: 'destructive' },
-      ]);
+  // DELETE /usuarios/{id} -> soft delete (status_conta = 'Inativo')
+  const handleDelete = (usuario) => {
+    if (usuario.status_conta === 'Inativo') {
+      mostrarMensagem('Usuário já inativo', `${usuario.nome_completo} já está inativo. Use "Editar" para reativar.`);
+      return;
     }
+    confirmarAcao(
+      'Inativar Usuário',
+      `Deseja inativar ${usuario.nome_completo}? O histórico será mantido e a conta poderá ser reativada pela edição.`,
+      'Inativar',
+      async () => {
+        try {
+          await inativarUsuario(usuario.id_usuario);
+          await carregarUsuarios();
+        } catch (erro) {
+          mostrarMensagem('Não foi possível inativar', erro.message);
+        }
+      }
+    );
   };
 
   const getStatusColor = (status) => {
@@ -166,12 +219,37 @@ export default function CrudUsuariosScreen({ onBackToMenu }) {
         </View>
       </View>
 
-      {/* --- LISTA DE USUÁRIOS (AGORA FILTRADA) --- */}
+      {/* --- LISTA DE USUÁRIOS (VINDA DA API) --- */}
+      {carregando ? (
+        <View style={styles.loadingBox}>
+          <ActivityIndicator size="large" color={COLORS.greenIF} />
+          <Text style={styles.loadingText}>Carregando usuários...</Text>
+        </View>
+      ) : (
       <FlatList
         data={usuariosFiltrados}
-        keyExtractor={(item) => item.id_usuario}
+        keyExtractor={(item) => String(item.id_usuario)}
         contentContainerStyle={styles.listContent}
-        ListEmptyComponent={<Text style={styles.emptyText}>Nenhum usuário encontrado.</Text>}
+        refreshControl={
+          <RefreshControl
+            refreshing={atualizando}
+            onRefresh={() => carregarUsuarios({ puxou: true })}
+            colors={[COLORS.greenIF]}
+            tintColor={COLORS.greenIF}
+          />
+        }
+        ListEmptyComponent={
+          erroCarregamento ? (
+            <View style={styles.errorBox}>
+              <Text style={styles.errorText}>⚠️ {erroCarregamento}</Text>
+              <TouchableOpacity style={styles.retryButton} onPress={() => { setCarregando(true); carregarUsuarios(); }}>
+                <Text style={styles.retryButtonText}>Tentar novamente</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <Text style={styles.emptyText}>Nenhum usuário encontrado.</Text>
+          )
+        }
         renderItem={({ item }) => (
           <View style={[styles.card, Platform.OS === 'ios' ? styles.cardShadowIOS : styles.cardShadowAndroid]}>
             <View style={styles.cardHeader}>
@@ -195,13 +273,14 @@ export default function CrudUsuariosScreen({ onBackToMenu }) {
               <TouchableOpacity style={styles.editButton} onPress={() => handleOpenEdit(item)}>
                 <Text style={styles.editButtonText}>✏️ Editar</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.deleteButton} onPress={() => handleDelete(item.id_usuario)}>
-                <Text style={styles.deleteButtonText}>🗑️ Excluir</Text>
+              <TouchableOpacity style={styles.deleteButton} onPress={() => handleDelete(item)}>
+                <Text style={styles.deleteButtonText}>🗑️ Inativar</Text>
               </TouchableOpacity>
             </View>
           </View>
         )}
       />
+      )}
 
       <TouchableOpacity style={styles.fab} onPress={handleOpenCreate} activeOpacity={0.8}>
         <Text style={styles.fabIcon}>+</Text>
@@ -244,8 +323,12 @@ export default function CrudUsuariosScreen({ onBackToMenu }) {
                 <SelectorChips options={opcoesStatus} selectedValue={statusConta} onSelect={setStatusConta} />
               </View>
 
-              <TouchableOpacity style={styles.saveButton} onPress={handleSave}>
-                <Text style={styles.saveButtonText}>Salvar Usuário</Text>
+              <TouchableOpacity style={[styles.saveButton, salvando && { opacity: 0.7 }]} onPress={handleSave} disabled={salvando}>
+                {salvando ? (
+                  <ActivityIndicator color={COLORS.white} />
+                ) : (
+                  <Text style={styles.saveButtonText}>Salvar Usuário</Text>
+                )}
               </TouchableOpacity>
             </ScrollView>
           </View>
@@ -275,6 +358,14 @@ const styles = StyleSheet.create({
   roleChipText: { fontSize: 13, color: COLORS.neutralTexto, fontWeight: '500' },
   roleChipTextActive: { color: COLORS.white, fontWeight: 'bold' },
   emptyText: { textAlign: 'center', marginTop: 30, color: COLORS.neutralTexto, fontSize: 16 },
+
+  // Estados de carregamento e erro de rede
+  loadingBox: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  loadingText: { marginTop: 12, color: COLORS.neutralTexto, fontSize: 14 },
+  errorBox: { alignItems: 'center', marginTop: 30, paddingHorizontal: 10 },
+  errorText: { textAlign: 'center', color: COLORS.redAccent, fontSize: 14, marginBottom: 16 },
+  retryButton: { backgroundColor: COLORS.greenIF, paddingHorizontal: 20, paddingVertical: 10, borderRadius: 8 },
+  retryButtonText: { color: COLORS.white, fontWeight: 'bold' },
 
   listContent: { paddingHorizontal: 20, paddingVertical: 24, paddingBottom: 100 }, 
   
